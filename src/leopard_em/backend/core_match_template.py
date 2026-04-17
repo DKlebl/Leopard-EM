@@ -436,8 +436,20 @@ def _core_match_template_single_gpu(
     """
     image_shape_real = (image_dft.shape[0], image_dft.shape[1] * 2 - 2)  # adj. for RFFT
 
-    # Create CUDA streams for parallel computation
-    streams = [torch.cuda.Stream(device=device) for _ in range(num_cuda_streams)]
+    # Create CUDA streams only for CUDA devices, otherwise use batched backend for CPU
+    is_cuda_device = device.type == "cuda"
+    if is_cuda_device:
+        streams = [torch.cuda.Stream(device=device) for _ in range(num_cuda_streams)]
+    else:
+        streams = []
+        # Force batched backend for CPU to avoid CUDA stream issues
+        if backend == "streamed":
+            warnings.warn(
+                f"Device {device} is CPU. Forcing backend='batched' instead of 'streamed' "
+                "because streamed backend requires CUDA streams.",
+                stacklevel=2,
+            )
+            backend = "batched"
 
     ########################################
     ### Pass all tensors onto the device ###
@@ -553,11 +565,11 @@ def _core_match_template_single_gpu(
             print(f"Error occurred in process {rank}: {e}")
             raise e
 
-    # Synchronization barrier post-computation
-    for stream in streams:
-        stream.synchronize()
-
-    torch.cuda.synchronize(device)
+    # Synchronization barrier post-computation (only for CUDA)
+    if is_cuda_device:
+        for stream in streams:
+            stream.synchronize()
+        torch.cuda.synchronize(device)
 
     return mip, best_global_index, correlation_sum, correlation_squared_sum
 
@@ -590,6 +602,8 @@ def _core_match_template_multiprocess_wrapper(
     # by the main process.
     result_dict[rank] = result
 
-    # Final cleanup to release all tensors from this GPU
-    torch.cuda.empty_cache()
-    torch.cuda.ipc_collect()
+    # Final cleanup to release tensors (only for CUDA)
+    device = kwargs.get("device")
+    if device and device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
